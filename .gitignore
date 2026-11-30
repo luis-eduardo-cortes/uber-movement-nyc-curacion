@@ -1,0 +1,19 @@
+# Datos originales (se descargan de github.com/xinychen/tracebase)
+tracebase-main/
+*.npz
+
+# Salidas pesadas que genera el protocolo
+datos_curados/
+*.rds
+
+# Archivos que genera el Knit
+protocolo/*.docx
+protocolo/*.knit.md
+protocolo/*_files/
+
+# R y Python
+.Rhistory
+.RData
+.Rproj.user/
+.ipynb_checkpoints/
+__pycache__/
