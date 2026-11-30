@@ -1,0 +1,404 @@
+---
+title: "Protocolo de curaduría de datos – Uber Movement (Nueva York, 2019)"
+author: "Luis Eduardo Cortés y Manuel Esteban Revelo"
+date: "2026-11-23"
+output:
+  bookdown::word_document2:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+	echo = TRUE,
+	message = FALSE,
+	warning = FALSE, comment = "",
+	fig.width = 8, fig.height = 4
+)
+```
+
+# Introducción
+
+Este protocolo documenta, paso a paso y con código en R, la curaduría de las velocidades
+horarias de Uber Movement para Nueva York (1 de enero al 11 de marzo de 2019). Los datos
+originales se descargaron del repositorio
+[tracebase](https://github.com/xinychen/tracebase/tree/main/datasets/NYC-movement-data-set)
+y **nunca se modifican**: todas las transformaciones se hacen sobre copias en memoria y el
+resultado se guarda en la carpeta `datos_curados/`. Así cualquier persona puede repetir el
+proceso desde los datos crudos y llegar al mismo resultado (trazabilidad y reproducibilidad).
+
+**Para correr este archivo:** descargar el ZIP de https://github.com/xinychen/tracebase,
+descomprimirlo y poner la carpeta `tracebase-main` en la misma carpeta de este `.Rmd`.
+Se necesitan unos 3 GB de RAM libres; el Knit puede tardar varios minutos.
+
+# Librerías
+
+```{r}
+library(tidyverse)
+library(knitr)
+set.seed(42)   # semilla fija para que las muestras aleatorias salgan siempre iguales
+```
+
+# Datos de origen
+
+```{r}
+# Busca sola la carpeta de los datos de Nueva York dentro de la carpeta de este .Rmd
+encontrados <- list.files(".", pattern = "^road\\.csv$", recursive = TRUE, full.names = TRUE)
+encontrados <- encontrados[grepl("NYC-movement-data-set", encontrados)]
+if (length(encontrados) == 0) {
+  stop("No se encontró la carpeta NYC-movement-data-set. Revisa que la carpeta tracebase-main ",
+       "(descomprimida) esté en la misma carpeta que este .Rmd: ", getwd())
+}
+carpeta  <- dirname(encontrados[1])
+carpeta
+archivos <- file.path(carpeta, paste0("hourly_speed_mat_2019_", 1:3, ".npz"))
+file.exists(archivos)   # deben salir tres TRUE
+
+road <- read.csv(file.path(carpeta, "road.csv"))
+names(road)[1] <- "indice_uber"
+road$id_tramo  <- seq_len(nrow(road))   # posición del tramo en la matriz (1 a 98.210)
+head(road)
+```
+
+Los archivos `.npz` son matrices de NumPy (Python). R no los lee directamente, así que se
+escribe una función que descomprime el archivo y lee los números con `readBin()`, que viene
+en R base. Cada matriz tiene **un tramo vial por fila y una hora por columna** en el archivo
+original; en R queda al revés (horas en filas, tramos en columnas), que es más eficiente.
+
+```{r}
+leer_npz <- function(archivo) {
+  tmp <- file.path(tempdir(), basename(archivo))
+  if (!dir.exists(tmp)) unzip(archivo, exdir = tmp)   # solo descomprime la primera vez
+  con <- file(file.path(tmp, "arr_0.npy"), "rb")
+  on.exit(close(con))
+  readBin(con, "raw", 6)                                   # código mágico \x93NUMPY
+  version <- readBin(con, "integer", 2, size = 1)
+  largo <- if (version[1] == 1) {
+    readBin(con, "integer", 1, size = 2, signed = FALSE, endian = "little")
+  } else {
+    readBin(con, "integer", 1, size = 4, endian = "little")
+  }
+  cabecera <- rawToChar(readBin(con, "raw", largo))
+  stopifnot(grepl("<f8", cabecera), grepl("'fortran_order': False", cabecera))
+  forma <- regmatches(cabecera, regexpr("\\([0-9]+, [0-9]+", cabecera))
+  forma <- as.numeric(regmatches(forma, gregexpr("[0-9]+", forma))[[1]])  # tramos, horas
+  v <- readBin(con, "double", n = prod(forma), size = 8, endian = "little")
+  stopifnot(length(v) == prod(forma))
+  dim(v) <- rev(forma)   # queda horas x tramos
+  v
+}
+```
+
+# Exploración de los datos crudos
+
+Primera lectura de los tres meses: se cuentan las horas con dato de cada tramo y se calculan
+indicadores básicos de calidad. En la matriz original **un 0 significa "sin dato"**, no un
+carro quieto.
+
+```{r}
+n_obs_tramo  <- 0
+suma_tramo   <- 0
+horas_total  <- 0
+crudo <- list(celdas = 0, observadas = 0, negativos = 0, na = 0, mayores_65 = 0, maximo = 0)
+muestra_cruda <- c()
+
+for (a in archivos) {
+  x <- leer_npz(a)
+  hay_dato <- x > 0
+  n_obs_tramo <- n_obs_tramo + colSums(hay_dato)
+  suma_tramo  <- suma_tramo + colSums(x)
+  horas_total <- horas_total + nrow(x)
+  crudo$celdas     <- crudo$celdas + length(x)
+  crudo$observadas <- crudo$observadas + sum(hay_dato)
+  crudo$negativos  <- crudo$negativos + sum(x < 0)
+  crudo$na         <- crudo$na + sum(is.na(x))
+  crudo$mayores_65 <- crudo$mayores_65 + sum(x > 65)
+  crudo$maximo     <- max(crudo$maximo, max(x))
+  muestra_cruda <- c(muestra_cruda, x[sample(which(hay_dato), 50000)])
+  rm(x, hay_dato); gc()
+}
+
+cat("Tramos:", length(n_obs_tramo), "| Horas:", horas_total, "| Celdas:", crudo$celdas, "\n")
+cat("Celdas con dato:", crudo$observadas, "\n")
+cat("Negativos:", crudo$negativos, "| NA:", crudo$na, "| Mayores a 65 mph:", crudo$mayores_65,
+    "| Máximo:", crudo$maximo, "mph\n")
+```
+
+## Medición de tasas de error
+
+En este dataset el error principal es el dato faltante (celdas en 0).
+
+```{r}
+tasa_general <- 100 * (1 - crudo$observadas / crudo$celdas)
+tasa_tramo   <- 100 * (1 - n_obs_tramo / horas_total)
+cat("Tasa de error general (faltantes):", round(tasa_general, 2), "%\n")
+summary(tasa_tramo)   # tasa de error por registro (tramo)
+cat("Tramos sin ningún dato:", sum(n_obs_tramo == 0), "\n")
+
+tibble(tasa_tramo) %>%
+  ggplot(aes(tasa_tramo)) +
+  geom_histogram(binwidth = 2, fill = "steelblue") +
+  geom_vline(xintercept = 50, linetype = "dashed", colour = "red") +
+  labs(title = "Porcentaje de horas sin dato por tramo (datos crudos)",
+       x = "% de horas sin dato", y = "Número de tramos")
+```
+
+# Protocolo de curación
+
+## Paso 1: seleccionar tramos con al menos 50 % de horas con dato
+
+Un tramo con muy pocos datos no permite describir su comportamiento. Se conservan los tramos
+con dato en al menos la mitad de las horas y se documenta qué tanto cambia la muestra.
+
+```{r}
+tasa_obs <- n_obs_tramo / horas_total
+sel <- tasa_obs >= 0.5
+media_cruda_tramo <- suma_tramo / n_obs_tramo   # promedio de cada tramo sin contar los 0
+cat("Tramos que se conservan:", sum(sel), "| Tramos que salen:", sum(!sel), "\n")
+cat("Velocidad media de los que se conservan:", round(mean(media_cruda_tramo[sel]), 2),
+    "mph | de los que salen:", round(mean(media_cruda_tramo[!sel & n_obs_tramo > 0]), 2), "mph\n")
+```
+
+Los tramos que se conservan son un poco más rápidos: son las vías con más tráfico de Uber.
+Esta limitación (sesgo hacia vías muy transitadas) se reporta en el informe.
+
+Segunda lectura: se arma la matriz solo con los tramos seleccionados.
+
+```{r}
+partes <- list()
+for (i in seq_along(archivos)) {
+  x <- leer_npz(archivos[i])
+  partes[[i]] <- x[, sel]
+  rm(x); gc()
+}
+M <- do.call(rbind, partes)
+rm(partes); gc()
+colnames(M) <- road$id_tramo[sel]
+dim(M)
+```
+
+## Paso 2: convertir los 0 en NA
+
+```{r}
+M[M == 0] <- NA
+cat("Porcentaje de NA en los tramos seleccionados:", round(100 * mean(is.na(M)), 2), "%\n")
+```
+
+## Paso 3: eliminar velocidades imposibles
+
+Más de 65 mph (105 km/h) no es creíble como promedio de una hora en Nueva York, donde el
+límite en autopistas está entre 45 y 55 mph. Esos valores pasan a NA.
+
+```{r}
+imposibles <- !is.na(M) & M > 65
+cat("Valores mayores a 65 mph:", sum(imposibles), "\n")
+M[imposibles] <- NA
+rm(imposibles); gc()
+```
+
+## Paso 4: calendario y horas sin ningún dato
+
+Las matrices no traen fechas: la columna 1 es el 1 de enero de 2019 a las 00:00 (hora local
+de Nueva York). Se reconstruye el calendario y se eliminan las horas sin ningún dato.
+
+```{r}
+fechas <- seq(as.POSIXct("2019-01-01 00:00", tz = "UTC"), by = "hour", length.out = nrow(M))
+vacias <- which(rowSums(!is.na(M)) == 0)
+fechas[vacias]
+if (length(vacias) > 0) {
+  M <- M[-vacias, , drop = FALSE]
+  fechas <- fechas[-vacias]
+}
+dim(M)
+```
+
+La única hora vacía es el 10 de marzo de 2019 a las 2:00 a. m.: ese día empezó el horario
+de verano en Estados Unidos y esa hora no existió.
+
+## Paso 5: eliminar tramos duplicados
+
+Dos tramos con exactamente la misma serie serían el mismo registro repetido. Se compara una
+"huella" de cada columna (suma, número de NA y suma ponderada por la posición).
+
+```{r}
+huella <- paste(round(colSums(M, na.rm = TRUE), 6),
+                colSums(is.na(M)),
+                round(colSums(M * seq_len(nrow(M)), na.rm = TRUE), 6))
+dup <- duplicated(huella)
+cat("Tramos duplicados:", sum(dup), "\n")
+if (any(dup)) M <- M[, !dup, drop = FALSE]
+cat("Tramos repetidos en road.csv (misma vía y nodos):",
+    sum(duplicated(road[, c("osm_way_id", "osm_start_node_id", "osm_end_node_id")])), "\n")
+```
+
+## Paso 6: marcar valores atípicos dentro de cada tramo
+
+Con la regla del IQR sobre todos los datos, casi todos los "atípicos" son autopistas
+funcionando normal. Por eso cada valor se compara con la media de **su propio tramo**
+(|z| > 3). Los atípicos se cuentan y se marcan, pero **no se borran**, porque pueden ser
+trancones o vías despejadas reales.
+
+```{r}
+media_t <- colMeans(M, na.rm = TRUE)
+sd_t    <- apply(M, 2, sd, na.rm = TRUE)
+n_atipicos <- vapply(seq_len(ncol(M)), function(j) {
+  sum(abs(M[, j] - media_t[j]) > 3 * sd_t[j], na.rm = TRUE)
+}, numeric(1))
+cat("Valores atípicos (|z| > 3):", sum(n_atipicos), "=",
+    round(100 * sum(n_atipicos) / sum(!is.na(M)), 2), "% de los datos con valor\n")
+```
+
+## Paso 7: estandarizar unidades (mph a km/h)
+
+```{r}
+M <- M * 1.609344
+```
+
+## Paso 8: variables de calendario
+
+Se agregan la hora, el día de la semana y si el día fue festivo en Estados Unidos (1 de
+enero, Martin Luther King el 21 de enero y Presidents' Day el 18 de febrero), porque los
+festivos se comportan como un domingo. También se marca la hora de las 7 p. m., que tiene
+una caída de cobertura sin explicación de tráfico (posible corte de los datos de Uber a
+medianoche en hora UTC).
+
+```{r}
+dias_semana <- c("Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb")
+festivos <- as.Date(c("2019-01-01", "2019-01-21", "2019-02-18"))
+
+calendario <- tibble(
+  fecha_hora    = fechas,
+  fecha         = as.Date(fechas),
+  hora          = as.integer(format(fechas, "%H", tz = "UTC")),
+  dia_semana    = factor(dias_semana[as.POSIXlt(fechas)$wday + 1],
+                         levels = c("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")),
+  festivo       = as.Date(fechas) %in% festivos,
+  hora_baja_cobertura = hora == 19,
+  vel_media_kmh = rowMeans(M, na.rm = TRUE),
+  pct_cobertura = 100 * rowMeans(!is.na(M))
+) %>%
+  mutate(tipo_dia = ifelse(dia_semana %in% c("Sáb", "Dom") | festivo,
+                           "Fin de semana o festivo", "Entre semana"))
+head(calendario)
+```
+
+# Resultado de la curación
+
+```{r}
+vel <- M[!is.na(M)]
+f <- function(x) format(x, big.mark = ".", decimal.mark = ",", scientific = FALSE, trim = TRUE)
+resumen <- tibble(
+  Indicador = c("Tramos", "Horas", "Celdas", "Celdas con dato", "% faltantes",
+                "Velocidad media (km/h)", "Mediana (km/h)", "Desviación estándar (km/h)",
+                "Mínimo (km/h)", "Máximo (km/h)"),
+  `Datos crudos` = sapply(c(length(n_obs_tramo), horas_total, crudo$celdas, crudo$observadas,
+                     round(tasa_general, 1), round(mean(muestra_cruda) * 1.609344, 1),
+                     round(median(muestra_cruda) * 1.609344, 1), round(sd(muestra_cruda) * 1.609344, 1),
+                     round(min(muestra_cruda) * 1.609344, 1), round(crudo$maximo * 1.609344, 1)), f),
+  `Datos curados` = sapply(c(ncol(M), nrow(M), length(M), length(vel), round(100 * mean(is.na(M)), 1),
+                      round(mean(vel), 1), round(median(vel), 1), round(sd(vel), 1),
+                      round(min(vel), 1), round(max(vel), 1)), f)
+)
+kable(resumen, caption = "Antes y después de la curación (las estadísticas de los datos crudos salen de una muestra de 150.000 valores)")
+```
+
+# Metadatos de los datos curados
+
+```{r}
+tramos <- road[as.integer(colnames(M)), ] %>%
+  select(id_tramo, osm_way_id, osm_start_node_id, osm_end_node_id) %>%
+  mutate(tasa_obs   = colMeans(!is.na(M)),
+         media_kmh  = media_t * 1.609344,
+         sd_kmh     = sd_t * 1.609344,
+         n_atipicos = n_atipicos)
+
+diccionario <- tribble(
+  ~Archivo, ~Variable, ~Descripción, ~Tipo, ~Dominio,
+  "velocidades_curadas_kmh.rds", "(matriz)", "Velocidad promedio por hora (filas) y tramo (columnas)", "Decimal", "0,4 – 104,6 km/h; NA = sin dato",
+  "tramos_curados.csv", "id_tramo", "Posición del tramo en la matriz original", "Entero", "1 – 98.210",
+  "tramos_curados.csv", "osm_way_id", "Vía de OpenStreetMap", "Entero largo", "IDs de OSM",
+  "tramos_curados.csv", "osm_start_node_id / osm_end_node_id", "Nodos de inicio y fin del tramo", "Entero largo", "IDs de OSM",
+  "tramos_curados.csv", "tasa_obs", "Proporción de horas con dato", "Decimal", "0,5 – 1",
+  "tramos_curados.csv", "media_kmh / sd_kmh", "Media y desviación de la velocidad del tramo", "Decimal", "km/h",
+  "tramos_curados.csv", "n_atipicos", "Valores con |z| > 3 dentro del tramo", "Entero", "0 o más",
+  "calendario_curado.csv", "fecha_hora", "Fecha y hora local de Nueva York", "Fecha-hora", "2019-01-01 a 2019-03-11",
+  "calendario_curado.csv", "hora / dia_semana", "Hora del día y día de la semana", "Entero / categoría", "0 – 23 / Lun – Dom",
+  "calendario_curado.csv", "festivo / tipo_dia", "Festivo de EE. UU. y tipo de día", "Lógico / categoría", "TRUE/FALSE",
+  "calendario_curado.csv", "hora_baja_cobertura", "Marca la hora de las 7 p. m.", "Lógico", "TRUE/FALSE",
+  "calendario_curado.csv", "vel_media_kmh / pct_cobertura", "Velocidad media y % de tramos con dato en esa hora", "Decimal", "km/h / %"
+)
+kable(diccionario, caption = "Diccionario de los datos curados")
+```
+
+# Análisis exploratorio con los datos curados
+
+```{r}
+calendario %>%
+  group_by(tipo_dia, hora) %>%
+  summarise(vel = mean(vel_media_kmh), .groups = "drop") %>%
+  ggplot(aes(hora, vel, colour = tipo_dia)) +
+  geom_line(linewidth = 1) + geom_point() +
+  scale_x_continuous(breaks = seq(0, 23, 3)) +
+  labs(title = "Velocidad media por hora del día", x = "Hora", y = "km/h", colour = "") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+```{r}
+calendario %>%
+  group_by(dia_semana, hora) %>%
+  summarise(vel = mean(vel_media_kmh), .groups = "drop") %>%
+  ggplot(aes(hora, dia_semana, fill = vel)) +
+  geom_tile() +
+  scale_fill_viridis_c(name = "km/h") +
+  scale_y_discrete(limits = rev) +
+  labs(title = "Velocidad media por día y hora", x = "Hora", y = "") +
+  theme_minimal()
+```
+
+```{r}
+calendario %>%
+  group_by(fecha) %>%
+  summarise(vel = mean(vel_media_kmh), festivo = any(festivo),
+            finde = first(dia_semana) %in% c("Sáb", "Dom")) %>%
+  ggplot(aes(fecha, vel)) +
+  geom_line(colour = "grey50") +
+  geom_point(aes(colour = case_when(festivo ~ "Festivo", finde ~ "Fin de semana", TRUE ~ "Entre semana"))) +
+  labs(title = "Velocidad media diaria", x = "", y = "km/h", colour = "") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+```{r}
+bind_rows(tibble(datos = "Crudos (sin contar los 0)", kmh = muestra_cruda * 1.609344),
+          tibble(datos = "Curados", kmh = sample(vel, 150000))) %>%
+  ggplot(aes(kmh, fill = datos)) +
+  geom_histogram(binwidth = 2, alpha = 0.6, position = "identity") +
+  labs(title = "Distribución de la velocidad antes y después de la curación",
+       x = "km/h", y = "Frecuencia", fill = "") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+```{r}
+tramos %>%
+  ggplot(aes(media_kmh)) +
+  geom_histogram(binwidth = 2, fill = "steelblue") +
+  labs(title = "Velocidad media por tramo (datos curados)",
+       subtitle = "El grupo a la derecha (más de 56 km/h) son autopistas",
+       x = "km/h", y = "Número de tramos") +
+  theme_minimal()
+```
+
+# Guardar los datos curados
+
+```{r}
+dir.create("datos_curados", showWarnings = FALSE)
+saveRDS(M, "datos_curados/velocidades_curadas_kmh.rds")
+write.csv(tramos, "datos_curados/tramos_curados.csv", row.names = FALSE)
+write.csv(calendario, "datos_curados/calendario_curado.csv", row.names = FALSE)
+list.files("datos_curados")
+```
+
+Para volver a cargar la matriz curada: `M <- readRDS("datos_curados/velocidades_curadas_kmh.rds")`.
+
+```{r}
+sessionInfo()$R.version$version.string   # versión de R usada
+```
